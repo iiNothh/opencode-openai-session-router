@@ -21,6 +21,7 @@ import type { SidebarAgent, SidebarRow, SnapshotEpochState } from "./sidebar-mod
 import { categoricalAgentPalette, resolveAgentColor, resolveHoverBackground, themeColor } from "./sidebar-colors";
 import type { SidebarColor } from "./sidebar-colors";
 import { RouterRpc } from "./rpc";
+import { openAccountsMenu } from "./account-menu";
 
 const COLORS = {
   green: "#168a58",
@@ -62,6 +63,8 @@ export function SessionSidebar(props: { sessionID: string }) {
   const [rootLocation, setRootLocation] = createSignal<RootLocation | undefined>(undefined, {
     equals: (a, b) => a?.directory === b?.directory,
   });
+  let closeAccountsMenu: (() => void) | undefined;
+  let accountsMenuDirectory: string | undefined;
   const rootID = () => props.sessionID;
   const theme = () => ctx.theme as unknown;
   const muted = createMemo(() => themeColor(theme(), [["text", "muted"], ["text", "subdued"]], COLORS.slate));
@@ -81,6 +84,15 @@ export function SessionSidebar(props: { sessionID: string }) {
       }));
   });
   const agentColor = (agentID: string) => resolveAgentColor(agentID, agents(), palette(), muted());
+
+  createEffect(() => {
+    const directory = rootLocation()?.directory;
+    if (accountsMenuDirectory && (!isRoot() || directory !== accountsMenuDirectory)) {
+      closeAccountsMenu?.();
+      closeAccountsMenu = undefined;
+      accountsMenuDirectory = undefined;
+    }
+  });
 
   // Plugin Data is a cache, not a guaranteed session index.
   createEffect(() => {
@@ -108,6 +120,11 @@ export function SessionSidebar(props: { sessionID: string }) {
         }
         if (active.id !== sessionID || active.parentID) return;
         const sessionLocation = active.location as RootLocation;
+        if (rootLocation()?.directory && rootLocation()!.directory !== sessionLocation.directory) {
+          closeAccountsMenu?.();
+          closeAccountsMenu = undefined;
+          accountsMenuDirectory = undefined;
+        }
         setRootLocation({ directory: sessionLocation.directory });
         setIsRoot(true);
         setSessionTree((previous) => previous.some((item) => item.id === active.id)
@@ -170,7 +187,13 @@ export function SessionSidebar(props: { sessionID: string }) {
         queueLoad();
       }
     });
-    onCleanup(() => { disposed = true; offEvents(); });
+    onCleanup(() => {
+      disposed = true;
+      offEvents();
+      closeAccountsMenu?.();
+      closeAccountsMenu = undefined;
+      accountsMenuDirectory = undefined;
+    });
   });
 
   // Subscribe before fetching. Revision checks prevent a late initial snapshot
@@ -282,6 +305,17 @@ export function SessionSidebar(props: { sessionID: string }) {
         accent={accent()}
         muted={muted()}
         hoverBackground={hoverBackground()}
+        onAccounts={() => {
+          const location = rootLocation();
+          if (!location || !isRoot()) return;
+          closeAccountsMenu?.();
+          accountsMenuDirectory = location.directory;
+          closeAccountsMenu = openAccountsMenu(
+            ctx,
+            location.directory,
+            () => isRoot() && untrack(rootLocation)?.directory === location.directory,
+          );
+        }}
         rowColor={(row) => agentColor(
           sessionTree().find((session) => session.id === row.sessionID)?.agent ?? row.agent,
         )}
@@ -308,6 +342,7 @@ interface SidebarViewProps {
   readonly accent: SidebarColor;
   readonly muted: SidebarColor;
   readonly hoverBackground: SidebarColor;
+  readonly onAccounts?: () => void;
   readonly rowColor: (row: SidebarRow) => SidebarColor;
   readonly onCollapse: () => void;
   readonly onToggle: () => void;
@@ -319,6 +354,7 @@ interface SidebarViewProps {
 export function SidebarView(props: SidebarViewProps) {
   const clicks = createPrimaryClickHandler((target) => {
     if (target === "collapse") props.onCollapse();
+    else if (target === "accounts") props.onAccounts?.();
     else if (target === "toggle") props.onToggle();
     else if (target === "more") props.onMore();
     else if (target === "less") props.onLess();
@@ -340,8 +376,6 @@ export function SidebarView(props: SidebarViewProps) {
       flexDirection="column"
       paddingTop={1}
       paddingBottom={1}
-      border={["left"]}
-      paddingLeft={1}
       paddingRight={1}
       onMouseUp={clicks.cancelAll}
       onMouseOut={(event) => {
@@ -358,6 +392,14 @@ export function SidebarView(props: SidebarViewProps) {
         >
           <text selectable={false} fg={props.accent}>{props.collapsed ? "›" : "⌄"}</text>
           <text selectable={false} fg={props.accent}> ACCOUNT ROUTER · {rows().length}</text>
+        </box>
+        <box
+          onMouseDown={(event) => controlDown("accounts", event)}
+          onMouseUp={(event) => controlUp("accounts", event)}
+          onMouseDrag={(event) => clicks.cancel("accounts", event)}
+          onMouseOut={(event) => controlOut("accounts", event)}
+        >
+          <text selectable={false} fg={props.accent}>ACC</text>
         </box>
         <box
           backgroundColor={statusColor()}

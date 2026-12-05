@@ -3,10 +3,11 @@ import plugin from "../src/index";
 import type { Plugin } from "@opencode/plugin/effect";
 import { Effect, Scope, Exit, Stream, Queue } from "effect";
 import { LOCAL_AUTH } from "../src/accounts";
-import type { RouterSnapshot } from "../src/panel-contract";
+import type { AccountsSnapshot, RouterSnapshot } from "../src/panel-contract";
 import { routingStorageKey, type RoutingStorage } from "../src/persistence";
 import { storageFixture } from "./storage-fixture";
 import { settingsStorageKey } from "../src/settings";
+import { accountPreferencesKey } from "../src/account-preferences";
 
 function context(providerPackage = "@opencode/ai/providers/openai", storage?: RoutingStorage) {
   const memory = new Map<string, unknown>();
@@ -33,7 +34,10 @@ function context(providerPackage = "@opencode/ai/providers/openai", storage?: Ro
   ];
   let snapshot!: () => Promise<RouterSnapshot>;
   let setEnabled!: (enabled: boolean) => Promise<RouterSnapshot>;
+  let accountsSnapshot!: () => Promise<AccountsSnapshot>;
+  let setAccountEnabled!: (id: string, enabled: boolean) => Promise<AccountsSnapshot>;
   const changed: RouterSnapshot[] = [];
+  const accountsChanged: AccountsSnapshot[] = [];
   let providerReads = 0, modelReads = 0;
   let activation = 0, transforms = 0;
   let hold = false, held = 0, interrupted = 0;
@@ -94,11 +98,18 @@ function context(providerPackage = "@opencode/ai/providers/openai", storage?: Ro
       register: (_definition: unknown, handlers: {
         snapshot(): Effect.Effect<RouterSnapshot>;
         setEnabled(input: { enabled: boolean }): Effect.Effect<RouterSnapshot>;
+        accounts(): Effect.Effect<AccountsSnapshot>;
+        setAccountEnabled(input: { id: string; enabled: boolean }): Effect.Effect<AccountsSnapshot>;
       }) =>
         registration("rpc").pipe(Effect.map((registered) => {
           snapshot = () => Effect.runPromise(handlers.snapshot());
           setEnabled = (enabled) => Effect.runPromise(handlers.setEnabled({ enabled }));
-          return { ...registered, events: { emit: (_name: string, value: RouterSnapshot) => Effect.sync(() => { changed.push(structuredClone(value)); }) } };
+          accountsSnapshot = () => Effect.runPromise(handlers.accounts());
+          setAccountEnabled = (id, enabled) => Effect.runPromise(handlers.setAccountEnabled({ id, enabled }));
+          return { ...registered, events: { emit: (name: string, value: RouterSnapshot | AccountsSnapshot) => Effect.sync(() => {
+            if (name === "changed") changed.push(structuredClone(value as RouterSnapshot));
+            else if (name === "accountsChanged") accountsChanged.push(structuredClone(value as AccountsSnapshot));
+          }) } };
         })),
     },
     event: {
@@ -107,6 +118,8 @@ function context(providerPackage = "@opencode/ai/providers/openai", storage?: Ro
   } as unknown as Plugin.Context;
   return { ctx, hooks, effects, models, connections, resolved, disposed, snapshot: () => snapshot(),
     setEnabled: (enabled: boolean) => setEnabled(enabled), changed,
+    accountsSnapshot: () => accountsSnapshot(), accountsChanged,
+    setAccountEnabled: (id: string, enabled: boolean) => setAccountEnabled(id, enabled),
     catalogReads: () => ({ provider: providerReads, model: modelReads }),
     rpcRegistered: () => typeof snapshot === "function",
     emit: (type: string, data: unknown) => Effect.runPromise(Queue.offer(events, { type, data })),
@@ -133,6 +146,178 @@ const waitFor = async (check: () => Promise<boolean>) => {
   for (let i = 0; i < 200; i++) { if (await check()) return; await Bun.sleep(2); }
   throw new Error("Expected plugin state was not published.");
 };
+
+test("accounts RPC is metadata-only, defaults ON, retains full indices and validates stable IDs", async () => {
+  const h = context();
+  const cleanup = await h.start();
+  try {
+    const first = await h.accountsSnapshot();
+    expect(first.instanceID).toBe((await h.snapshot()).instanceID);
+    expect(first.accounts.map(({ id, index, enabled }) => [id, index, enabled])).toEqual([
+      ["key", 0, true], ["sharing", 1, true], ["codex-a", 2, true], ["codex-b", 3, true],
+    ]);
+    expect(h.resolved).toEqual([]);
+    expect(h.catalogReads()).toEqual({ provider: 0, model: 0 });
+    expect(JSON.stringify(first)).not.toMatch(/fake-|refresh|expires|metadata|accountID|signing|capability/);
+    const off = await h.setAccountEnabled("codex-a", false);
+    expect(off.revision).toBe(first.revision + 1);
+    expect(off.accounts[2]).toEqual({ id: "codex-a", index: 2, label: "02-private-label-a", enabled: false });
+    await waitFor(async () => h.accountsChanged.at(-1)?.revision === off.revision);
+    expect(h.accountsChanged.at(-1)).toEqual(off);
+    expect(await h.setAccountEnabled("codex-a", false)).toEqual(off);
+    await expect(h.setAccountEnabled("unknown", false)).rejects.toThrow("no longer available");
+    expect(h.resolved).toEqual([]);
+    h.connections.push({ type: "credential", id: "added", method: "key", label: "04-added" });
+    await h.emit("credential.updated", { integrationID: "openai" });
+    await waitFor(async () => (await h.accountsSnapshot()).accounts.length === 5);
+    expect((await h.accountsSnapshot()).accounts[4]).toEqual({ id: "added", index: 4, label: "04-added", enabled: true });
+    const b = h.connections.find((row) => row.id === "codex-b")!;
+    b.label = "00-before-key";
+    await h.emit("credential.updated", { integrationID: "openai" });
+    await waitFor(async () => (await h.accountsSnapshot()).accounts[0]?.id === "codex-b");
+    expect((await h.accountsSnapshot()).accounts.find(({ id }) => id === "codex-a")?.enabled).toBe(false);
+    expect(h.resolved).toEqual([]);
+  } finally { await cleanup(); }
+});
+
+test("disabled native-active account routes only to enabled compatible alternate; empty cases are owned English errors with command", async () => {
+  const h = context();
+  const cleanup = await h.start();
+  const request = (sessionID: string) => ({
+    sessionID, kind: "primary", model: { providerID: "openai", id: "native" }, headers: {},
+  });
+  try {
+    await h.setAccountEnabled("codex-a", false); // native active remains a; never activate globally
+    const first: any = request("one");
+    await h.hooks.get("model.request")!(first);
+    expect(first.baseURL).toMatch(/^http:\/\/127\.0\.0\.1:/);
+    expect((await h.snapshot()).assignments).toEqual([{ sessionID: "one", accountIndex: 3 }]);
+    await h.setAccountEnabled("codex-b", false); // key/sharing still ON, but incompatible
+    const incompatible: any = request("incompatible");
+    await expect(h.hooks.get("model.request")!(incompatible)).rejects.toThrow(
+      "[opencode-openai-session-router] No enabled compatible OpenAI account");
+    expect(incompatible.baseURL).toBeUndefined();
+    for (const id of ["key", "sharing"]) await h.setAccountEnabled(id, false);
+    (h.connections.find((row) => row.id === "codex-a") as any).status = { type: "signin" };
+    const beforeAllOffResolution = h.resolved.length;
+    const empty: any = request("empty");
+    try {
+      await h.hooks.get("model.request")!(empty);
+      throw new Error("Expected empty policy failure.");
+    } catch (error) {
+      expect(String(error)).toContain("[opencode-openai-session-router]");
+      expect(String(error)).toContain("All OpenAI accounts are disabled");
+      expect(String(error)).toContain("/oai-router-accounts");
+      expect(String(error)).not.toContain("sidebar");
+      expect(String(error)).not.toContain("ACC");
+    }
+    expect(empty.baseURL).toBeUndefined();
+    expect(empty.headers).toEqual({});
+    expect(h.resolved).toHaveLength(beforeAllOffResolution); // no OAuth refresh either
+    const staleWS: any = { ...first, url: first.baseURL.replace("http:", "ws:") + "/responses" };
+    await expect(h.hooks.get("experimental.ws.handshake")!(staleWS)).rejects.toThrow("/oai-router-accounts");
+    expect((await h.snapshot()).assignments).toEqual([{ sessionID: "one", accountIndex: 3 }]);
+    const before = h.resolved.length;
+    await h.setEnabled(false);
+    const native: any = { ...request("native-off"), baseURL: "https://chatgpt.com/backend-api/codex",
+      headers: { authorization: "Bearer selected-native" } };
+    const original = structuredClone(native);
+    await h.hooks.get("model.request")!(native);
+    expect(native).toEqual(original);
+    expect(h.resolved).toHaveLength(before);
+    expect(h.counts().activation).toBe(0);
+  } finally { await cleanup(); }
+});
+
+test("account OFF preference restores before RPC/admission with old mappings/settings intact and metadata reorder safe", async () => {
+  const disk = storageFixture();
+  let cleanup: (() => Promise<void>) | undefined;
+  try {
+    const h = context("@opencode/ai/providers/openai", disk.port);
+    const mapping = { version: 1, sessions: [{ sessionID: "old", accountID: "codex-a", primary: true }],
+      cursor: { nextAccountID: "codex-b", order: ["codex-a", "codex-b"] } };
+    disk.put(routingStorageKey(h.ctx.location), mapping);
+    disk.put(settingsStorageKey(h.ctx.location), { version: 1, enabled: true });
+    cleanup = await h.start();
+    await h.setAccountEnabled("codex-a", false);
+    expect((await h.snapshot()).assignments).toEqual([{ sessionID: "old", accountIndex: 2 }]);
+    await cleanup(); cleanup = undefined;
+    disk.reopen();
+    const restored = context("@opencode/ai/providers/openai", disk.port);
+    const a = restored.connections.find((row) => row.id === "codex-a")!;
+    a.label = "00-before-key";
+    cleanup = await restored.start();
+    expect(restored.resolved).toEqual([]);
+    expect((await restored.accountsSnapshot()).accounts[0]).toEqual({
+      id: "codex-a", index: 0, label: "00-before-key", enabled: false,
+    });
+    expect((await restored.snapshot()).assignments).toEqual([{ sessionID: "old", accountIndex: 0 }]);
+    expect(disk.read(routingStorageKey(h.ctx.location))).toEqual(mapping);
+    expect(disk.read(settingsStorageKey(h.ctx.location))).toEqual({ version: 1, enabled: true });
+    const next: any = { sessionID: "next", kind: "primary", model: { providerID: "openai", id: "native" }, headers: {} };
+    await restored.hooks.get("model.request")!(next);
+    expect((await restored.snapshot()).assignments.find(({ sessionID }) => sessionID === "next")?.accountIndex).toBe(3);
+    restored.connections.splice(restored.connections.indexOf(a), 1);
+    await restored.emit("credential.updated", { integrationID: "openai" });
+    await waitFor(async () => !(await restored.accountsSnapshot()).accounts.some(({ id }) => id === "codex-a"));
+    await expect(restored.setAccountEnabled("codex-a", true)).rejects.toThrow("no longer available");
+    restored.connections.push(a);
+    await restored.emit("credential.updated", { integrationID: "openai" });
+    await waitFor(async () => (await restored.accountsSnapshot()).accounts.some(({ id }) => id === "codex-a"));
+    expect((await restored.accountsSnapshot()).accounts.find(({ id }) => id === "codex-a")?.enabled).toBe(false);
+  } finally { await cleanup?.(); disk.cleanup(); }
+});
+
+test("account toggle during resolver await is honored at admission; all-OFF never silently hands back native auth", async () => {
+  const h = context();
+  const cleanup = await h.start();
+  const resume = h.pauseResolver();
+  try {
+    const request: any = { sessionID: "raced", kind: "primary", model: { providerID: "openai", id: "native" }, headers: {} };
+    const pending = h.hooks.get("model.request")!(request);
+    // Attach rejection ownership before releasing the controlled async operation.
+    const result = Promise.resolve(pending).then(() => "admitted", (error) => String(error));
+    await waitFor(async () => h.held() > 0);
+    for (const row of (await h.accountsSnapshot()).accounts) await h.setAccountEnabled(row.id, false);
+    resume();
+    expect(await result).toContain("All OpenAI accounts are disabled");
+    expect(request.baseURL).toBeUndefined();
+    expect((await h.snapshot()).assignments).toEqual([]);
+    await h.setAccountEnabled("codex-b", true);
+    const next: any = { ...request, sessionID: "next" };
+    await h.hooks.get("model.request")!(next);
+    expect((await h.snapshot()).assignments).toEqual([{ sessionID: "next", accountIndex: 3 }]);
+  } finally { resume(); await cleanup(); }
+});
+
+test("invalid persisted account preferences block all registrations; desired state survives failed save without false rollback", async () => {
+  const disk = storageFixture();
+  let cleanup: (() => Promise<void>) | undefined;
+  try {
+    const invalid = context("@opencode/ai/providers/openai", disk.port);
+    const key = accountPreferencesKey(invalid.ctx.location);
+    disk.put(key, { version: 99, disabled: [] });
+    await expect(invalid.start()).rejects.toThrow("Saved account preferences are invalid");
+    expect(invalid.hooks.size).toBe(0);
+    expect(invalid.rpcRegistered()).toBe(false);
+    expect(disk.read(key)).toEqual({ version: 99, disabled: [] });
+    disk.put(key, { version: 1, disabled: [] });
+    const failed = context("@opencode/ai/providers/openai", {
+      get: disk.port.get,
+      set: async (target, value) => {
+        if (target === key) throw new Error("private-backend");
+        await disk.port.set(target, value);
+      },
+    });
+    cleanup = await failed.start();
+    await expect(failed.setAccountEnabled("codex-a", false)).rejects.toThrow("Account preferences could not be saved.");
+    expect((await failed.accountsSnapshot()).accounts[2]?.enabled).toBe(false);
+    await waitFor(async () => failed.accountsChanged.at(-1)?.accounts[2]?.enabled === false);
+    expect(disk.read(key)).toEqual({ version: 1, disabled: [] }); // storage failed, not a pretend rollback
+    await expect(cleanup()).rejects.toThrow("Account preferences could not be saved.");
+    cleanup = undefined;
+  } finally { await cleanup?.().catch(() => {}); disk.cleanup(); }
+});
 
 test("sidebar RPC toggles authoritative enabled/revision/events; OFF delegates untouched without catalog/resolve or history/cursor changes", async () => {
   const disk = storageFixture();

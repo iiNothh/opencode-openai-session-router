@@ -169,6 +169,7 @@ describe("native sidebar rendering", () => {
     const claims: Array<{ append?: string }> = [];
     await tuiPlugin.setup({
       ui: { slot: (claim: { append?: string }) => { claims.push(claim); return () => {}; } },
+      keymap: { layer: () => {} },
     } as never);
     expect(claims).toHaveLength(1);
     expect(claims[0].append).toBe("sidebar.content");
@@ -213,6 +214,8 @@ describe("native sidebar rendering", () => {
       await setup.flush();
       const frame = setup.captureCharFrame();
       expect(frame).toContain("› ACCOUNT ROUTER · 10");
+      expect(frame).toContain("ACC");
+      expect(frame).not.toContain("│");
       expect(frame).toContain("…");
       expect(frame).not.toMatch(/\bOFF\b/);
       expect(frame).not.toMatch(/\bON\b/);
@@ -549,6 +552,7 @@ describe("native sidebar rendering", () => {
       expect(frame()).toContain("agent-29: Native title");
       expect(frame()).not.toContain("agent-29: agent-29:");
       expect(frame()).toContain("⌄ ACCOUNT ROUTER · 10");
+      expect(frame()).toContain("ACC");
       expect(frame()).toContain("ON");
       expect(countRows()).toBeLessThanOrEqual(10);
       const rowSpans = setup.captureSpans().lines.flatMap((line) => line.spans);

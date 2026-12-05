@@ -151,6 +151,7 @@ The **Account Router** section appears in the main session's right sidebar:
 - Click a row to open its session. Hover highlights the row without changing its
   agent color.
 - The header collapses the list independently of the routing switch.
+- **ACC**, immediately left of the routing switch, opens the account menu.
 - All controls activate on a completed primary-button press and release.
   Control labels are nonselectable; session titles remain selectable.
 
@@ -166,6 +167,30 @@ Already-admitted responses continue normally. Switching OFF does not erase
 assignment history or the allocation cursor. While OFF, displayed numbers
 describe stored history, not necessarily the account OpenCode is currently using.
 The preference is saved per Location and is controlled only from the sidebar.
+
+### Choose accounts for routing
+
+Run **`/oai-router-accounts`** or click **ACC** in the sidebar header to open the
+same scrollable account menu. Each row shows the native account number and label,
+with its own **ON / OFF** button.
+
+All accounts default to **ON**, including newly added accounts. Preferences are
+saved per Location using stable native credential IDs. Turning an account OFF
+does not delete it, change OpenCode's selected account or renumber the list.
+
+While the main routing switch is ON, only enabled, compatible accounts can
+receive new routed requests or unsent failover attempts. Responses already sent
+are not interrupted. If no enabled compatible account is available, the request
+stops instead of falling back to a disabled account or another authentication
+family. With the main switch OFF, OpenCode retains control of account selection.
+
+For example, when every account is disabled, the plugin reports:
+
+```text
+[opencode-openai-session-router] All OpenAI accounts are disabled for routing. Enable an account with /oai-router-accounts.
+```
+
+This is a plugin-owned error, not a simulated OpenCode authentication error.
 
 ### Account numbers
 

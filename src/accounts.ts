@@ -1,6 +1,6 @@
 import type { ConnectionInfo } from "@opencode/client";
 import type { Credential } from "@opencode/schema/credential";
-import type { RouterRuntime } from "./runtime";
+import { NoEnabledAccountsError, type RouterRuntime } from "./runtime";
 
 export type OAuthFamily = "codex" | "token-sharing";
 export function family(methodID: string): OAuthFamily | undefined {
@@ -42,7 +42,7 @@ export class NativeAccounts {
       for (const id of this.families.keys()) if (!ids.has(id)) this.families.delete(id);
       // Do not insert unclassified entries or expose an incremental lookup.
       this.connections = new Map([...this.connections].filter(([id]) => ids.has(id)));
-      this.runtime.setNativeOrder(native.map(({ id }, index) => ({ id, index })));
+      this.runtime.setNativeOrder(native.map(({ id, label }, index) => ({ id, index, label })));
     });
     this.tail = next.catch(() => {});
     return next;
@@ -53,16 +53,24 @@ export class NativeAccounts {
       if (this.closed || signal?.aborted) return;
       const active = await this.port.active(signal);
       if (this.closed || signal?.aborted) return;
-      if (active?.type !== "credential" || active.method !== "oauth" || active.status) return;
+      if (active?.type !== "credential" || active.method !== "oauth") return;
+      const connections = await this.port.connections(signal);
+      if (this.closed || signal?.aborted) return;
+      const native = nativeMenu(connections);
+      // FRESH metadata proves the empty policy without resolving any token.
+      // A newly saved account defaults ON even if its metadata event is pending.
+      // Keep key/foreign authentication bypass outside this OAuth-only gate.
+      if (native.length && native.every(({ id }) => !this.runtime.accountEnabled(id))) {
+        throw new NoEnabledAccountsError("all-disabled");
+      }
+      if (!native.length) throw new NoEnabledAccountsError("no-saved");
+      if (active.status) return;
       const credential = await this.port.resolve(active, signal);
       if (this.closed || signal?.aborted) return;
       if (credential?.type !== "oauth") return;
       const selected = family(credential.methodID);
       if (!selected) return;
       this.families.set(active.id, selected);
-      const connections = await this.port.connections(signal);
-      if (this.closed || signal?.aborted) return;
-      const native = nativeMenu(connections);
       const identities = new Set(native.map(({ id }) => id));
       for (const id of this.families.keys()) if (!identities.has(id)) this.families.delete(id);
       const available: { id: string; index: number }[] = [];
@@ -73,6 +81,10 @@ export class NativeAccounts {
         if (this.closed || signal?.aborted) return;
         if (connection.method !== "oauth" || connection.status) continue;
         nextConnections.set(connection.id, connection);
+        // Disabled identities need no background classification/refresh. The
+        // active credential alone still selects the native OAuth family; it is
+        // never sent merely because OpenCode has selected it globally.
+        if (!this.runtime.accountEnabled(connection.id) && !this.families.has(connection.id)) continue;
         if (!this.families.has(connection.id)) {
           try {
             const resolved = connection.id === active.id ? credential :
@@ -86,7 +98,7 @@ export class NativeAccounts {
       // No await between the corresponding lookup/pool publication. Install the
       // lookup first so synchronous runtime snapshot observers see the same set.
       this.connections = nextConnections;
-      this.runtime.setAccounts(available, native.map(({ id }, index) => ({ id, index })));
+      this.runtime.setAccounts(available, native.map(({ id, label }, index) => ({ id, index, label })));
       return selected;
     });
     this.tail = next.catch(() => {});

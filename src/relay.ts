@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { ServerWebSocket } from "bun";
 import { LOCAL_AUTH, nativeBase, type OAuthFamily } from "./accounts";
-import { RouterRuntime, type LogicalCall, type RoutingOperation } from "./runtime";
+import { NoEnabledAccountsError, RouterRuntime, type LogicalCall, type RoutingOperation } from "./runtime";
 import { compactSuccess, ResponseLifecycle, sseData, sseFrame, terminal, wire429, wireEvent, wsLimit } from "./relay-protocol";
 import { CONTROL, ORIGINAL, record, type ManagedFailure } from "./retry-control";
 import { webSocketProxy } from "./network";
@@ -118,7 +118,8 @@ export class SessionRelay {
         message: (socket, data) => {
           clearTimeout(socket.data.unusedLease);
           if (typeof data !== "string") { socket.close(1008, "Text native frames required"); return; }
-          void this.wsExchange(socket, data).catch(() => socket.close(1011, "Local relay exchange failed"));
+          void this.wsExchange(socket, data).catch((error) =>
+            socket.close(1011, error instanceof NoEnabledAccountsError ? error.wireReason : "Local relay exchange failed"));
         },
         close: (socket) => {
           clearTimeout(socket.data.unusedLease);
@@ -239,18 +240,22 @@ export class SessionRelay {
       let first: SocketData["first"];
       let upgraded = false;
       try {
-        const id = pending.state.routing.candidates.find((id) =>
-          !pending.state.limited.has(id) && this.runtime.available(id));
-        if (!id) throw new Error("No native candidate remains.");
-        const headers = await this.dependencies.headers(id, binding.family, request.headers, abort.signal);
-        const socket = await this.open(this.target(binding, false, true), headers, abort.signal);
-        first = { socket, id };
-        if (this.closed || binding.call.cancelled || abort.signal.aborted) throw new Error("Cancelled.");
-        if (server.upgrade(request, { data: { binding, headers: request.headers, first, pending } })) {
-          upgraded = true;
-          return;
+        for (const id of pending.state.routing.candidates) {
+          if (pending.state.limited.has(id) || !this.runtime.available(id)) continue;
+          const headers = await this.dependencies.headers(id, binding.family, request.headers, abort.signal);
+          if (!this.runtime.available(id)) continue; // disabled during native refresh
+          const socket = await this.open(this.target(binding, false, true), headers, abort.signal);
+          if (!this.runtime.available(id)) { socket.close(); continue; } // preconnect sent NO model frame
+          first = { socket, id };
+          if (this.closed || binding.call.cancelled || abort.signal.aborted) throw new Error("Cancelled.");
+          if (server.upgrade(request, { data: { binding, headers: request.headers, first, pending } })) {
+            upgraded = true;
+            return;
+          }
+          socket.close();
+          break;
         }
-        socket.close();
+        this.runtime.requireAvailable(pending.state.routing.candidates);
       } catch {
         first?.socket.close();
         return localError("Native WebSocket unavailable; native fallback may proceed.", 502);
@@ -303,7 +308,10 @@ export class SessionRelay {
       return localError("Native post-send transport handoff cannot be safely replayed.");
     }
     let exchange: ReturnType<SessionRelay["start"]>;
-    try { exchange = this.start(binding); } catch { return localError("Local routing state expired, cancelled or busy."); }
+    try { exchange = this.start(binding); } catch (error) {
+      if (error instanceof NoEnabledAccountsError) throw error;
+      return localError("Local routing state expired, cancelled or busy.");
+    }
     const { state, abort } = exchange;
     const signal = invocationSignal ? AbortSignal.any([request.signal, invocationSignal]) : request.signal;
     const cancel = () => { this.runtime.cancel(binding.call); };
@@ -342,6 +350,8 @@ export class SessionRelay {
         if (abort.signal.aborted || binding.call.cancelled) throw new Error("Cancelled.");
         if (state.limited.has(id) || !this.runtime.available(id)) continue;
         const headers = await this.dependencies.headers(id, binding.family, request.headers, abort.signal);
+        if (!this.runtime.available(id)) continue;
+        if (abort.signal.aborted || binding.call.cancelled) throw new Error("Cancelled.");
         state.tried.add(id);
         const response = await this.sendHTTP(this.target(binding, compact), {
           method: "POST", headers, body, signal: abort.signal, redirect: "manual",
@@ -466,10 +476,13 @@ export class SessionRelay {
         preHandoff = undefined; // body now owns iterator/end/release
         return result;
       }
+      this.runtime.requireAvailable(state.routing.candidates);
       if (!last) return localError("No native accounts remain available.");
       const final = this.failure(binding, state, last, this.target(binding, compact));
       return failureResponse(final);
-    } catch {
+    } catch (error) {
+      if (error instanceof NoEnabledAccountsError) throw error;
+      if (!abort.signal.aborted && !binding.call.cancelled) this.runtime.requireAvailable(state.routing.candidates);
       return localError("Local native exchange failed or was cancelled.", 502);
     } finally {
       if (!streaming) {
@@ -509,19 +522,25 @@ export class SessionRelay {
         if (first?.id === id && first.socket.readyState === WebSocket.OPEN) socket = first.socket;
         else {
           first?.socket.close();
-          socket = await this.open(this.target(binding, false, true),
-            await this.dependencies.headers(id, binding.family, host.data.headers, abort.signal), abort.signal);
+          const headers = await this.dependencies.headers(id, binding.family, host.data.headers, abort.signal);
+          if (!this.runtime.available(id)) continue;
+          socket = await this.open(this.target(binding, false, true), headers, abort.signal);
         }
+        if (!this.runtime.available(id)) { socket.close(); continue; }
+        if (abort.signal.aborted || binding.call.cancelled) { socket.close(); throw new Error("Cancelled."); }
         state.tried.add(id);
         const result = await this.wsAttempt(socket, host, binding, state, id, frame, abort.signal);
         if (result.retry) { state.limited.add(id); last = result.retry; continue; }
         return;
       }
+      this.runtime.requireAvailable(state.routing.candidates);
       if (!last) throw new Error("No native accounts available.");
       const final = this.failure(binding, state, { transport: "ws", status: 0, headers: [], body: last });
       host.send(final.body);
     } finally {
       host.data.abort = undefined;
+      host.data.first?.socket.close();
+      host.data.first = undefined;
       exchange.end();
     }
   }
@@ -578,6 +597,7 @@ export class SessionRelay {
         } catch { finish(undefined, new Error("Invalid native lifecycle.")); }
       };
       if (signal.aborted) { cancel(); return; }
+      if (!this.runtime.available(accountID)) { finish(undefined, new NoEnabledAccountsError()); return; }
       binding.call.sentWebSocket = true;
       socket.send(frame); // ORIGINAL native frame, no history reconstruction.
     });

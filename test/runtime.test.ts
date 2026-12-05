@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { RouterRuntime } from "../src/runtime";
+import { NoEnabledAccountsError, RouterRuntime } from "../src/runtime";
 
 test("full native indices, committed assignments, and foreign primary display are separate", () => {
   const runtime = new RouterRuntime();
@@ -157,5 +157,68 @@ test("enabled policy changes revision/events only, preserving durable history/cu
   expect(runtime.router.state().cursor).toEqual(durable.cursor);
   expect(events).toEqual([false, false, true]);
   expect(saves).toBe(1); // successful alternate, not toggles
+  runtime.dispose();
+});
+test("per-account policy preserves full menu ordinals/history, rejects unknown IDs and defaults additions ON", () => {
+  const runtime = new RouterRuntime();
+  const all = [{ id: "a", index: 0, label: "OAuth" }, { id: "foreign", index: 1, label: "OAuth Z" },
+    { id: "b", index: 2, label: "OpenAI" }];
+  runtime.setAccounts([all[0]!, all[2]!], all);
+  runtime.setPrimaryProvider("s", true);
+  runtime.begin("s", "primary");
+  const before = runtime.accountsSnapshot();
+  const history = runtime.durableSnapshot().sessions;
+  const off = runtime.setAccountEnabled("a", false);
+  expect(off.revision).toBe(before.revision + 1);
+  expect(off.accounts.map(({ index, enabled }) => [index, enabled])).toEqual([[0, false], [1, true], [2, true]]);
+  expect(runtime.durableSnapshot().sessions).toEqual(history);
+  expect(runtime.snapshot().assignments).toEqual([{ sessionID: "s", accountIndex: 0 }]);
+  expect(runtime.begin("new", "primary").routing.candidates).toEqual(["b"]);
+  expect(() => runtime.setAccountEnabled("unknown", false)).toThrow("no longer available");
+  runtime.setAccountEnabled("b", false);
+  expect(() => runtime.begin("empty", "primary")).toThrow(NoEnabledAccountsError); // foreign is not compatible
+  runtime.setAccounts([all[0]!, all[2]!, { id: "new", index: 3 }], [...all, { id: "new", index: 3, label: "Z" }]);
+  expect(runtime.begin("added", "primary").routing.candidates).toEqual(["new"]);
+  expect(runtime.accountsSnapshot().accounts[3]?.enabled).toBe(true);
+  runtime.dispose();
+});
+
+test("disabled sent completion finishes without disabled CAS commit; 429 latches survive policy and auxiliary reentry", () => {
+  const runtime = new RouterRuntime();
+  runtime.setAccounts([{ id: "a", index: 0 }, { id: "b", index: 1 }]);
+  const call = runtime.begin("s", "compaction");
+  const operation = runtime.enter(call);
+  operation.limited.add("a");
+  operation.tried.add("a");
+  runtime.setAccountEnabled("b", false);
+  runtime.complete(operation, "b"); // response sent before disable
+  runtime.end(operation);
+  expect(call.outcome).toBe("success");
+  expect(runtime.router.getAssignedAccount("s")).toBe("a"); // no newly committed disabled alternate
+  runtime.setAccountEnabled("b", true);
+  // A successful nudge deliberately starts fresh, unlike an unsuccessful retry.
+  const nudge = runtime.enter(call);
+  expect(nudge.limited.size).toBe(0);
+  nudge.limited.add("a");
+  runtime.end(nudge);
+  runtime.setAccountEnabled("b", false);
+  runtime.setAccountEnabled("b", true);
+  const retry = runtime.enter(call);
+  expect([...retry.limited]).toEqual(["a"]);
+  expect(runtime.available("b")).toBe(true);
+  runtime.end(retry);
+  runtime.dispose();
+});
+
+test("owned empty errors distinguish no saved/all disabled/incompatible and fit real WS close reason limit", () => {
+  const runtime = new RouterRuntime();
+  expect(() => runtime.begin("empty", "primary")).toThrow("No saved OpenAI accounts");
+  for (const reason of ["all-disabled", "no-saved", "no-compatible"] as const) {
+    const error = new NoEnabledAccountsError(reason);
+    expect(error.message).toContain("[opencode-openai-session-router]");
+    expect(error.message).toContain("/oai-router-accounts");
+    expect(error.message).not.toMatch(/sidebar|\bACC\b/);
+    expect(new TextEncoder().encode(error.wireReason).length).toBeLessThanOrEqual(123);
+  }
   runtime.dispose();
 });

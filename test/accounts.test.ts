@@ -130,6 +130,22 @@ test("inactive transient resolver failure is not a cross-request blacklist", asy
   f.runtime.dispose();
 });
 
+test("all-OFF guard uses fresh metadata: newly saved compatible account defaults ON before metadata event", async () => {
+  const f = fixture();
+  try {
+    await f.accounts.refreshMetadata();
+    for (const { id } of f.runtime.accountsSnapshot().accounts) f.runtime.setAccountEnabled(id, false);
+    const before = f.resolves.length;
+    await expect(f.accounts.pool()).rejects.toThrow("All OpenAI accounts are disabled");
+    expect(f.resolves).toHaveLength(before);
+    f.connections.push({ type: "credential", id: "new-enabled", method: "oauth", label: "05-new" });
+    // No refreshMetadata/event; the next genuine request must still discover it.
+    expect(await f.accounts.pool()).toBe("codex");
+    expect(f.runtime.begin("new", "primary").routing.candidates).toEqual(["new-enabled"]);
+    expect(f.runtime.accountsSnapshot().accounts.find(({ id }) => id === "new-enabled")?.enabled).toBe(true);
+  } finally { f.accounts.dispose(); f.runtime.dispose(); }
+});
+
 test("active-first API priority never changes native label-sorted indices, sticky IDs or cursor", async () => {
   const f = fixture(true);
   try {

@@ -1,3 +1,5 @@
+import type { AccountsSnapshot } from "./panel-contract";
+
 export interface SidebarSession {
   readonly id: string;
   readonly parentID?: string;
@@ -123,6 +125,44 @@ export function toggleSidebarCollapsed(collapsed: boolean): boolean {
   return !collapsed;
 }
 
+export interface AccountsEpochState {
+  readonly snapshot?: AccountsSnapshot;
+  readonly retiredInstanceIDs: ReadonlySet<string>;
+}
+
+export function initialAccountsEpochState(): AccountsEpochState {
+  return { retiredInstanceIDs: new Set() };
+}
+
+export function acceptAccountsSnapshot(
+  state: AccountsEpochState,
+  incoming: AccountsSnapshot,
+): AccountsEpochState {
+  if (state.retiredInstanceIDs.has(incoming.instanceID)) return state;
+  const current = state.snapshot;
+  if (current?.instanceID === incoming.instanceID) {
+    return incoming.revision < current.revision ? state : { ...state, snapshot: incoming };
+  }
+  const retiredInstanceIDs = new Set(state.retiredInstanceIDs);
+  if (current) retiredInstanceIDs.add(current.instanceID);
+  return { snapshot: incoming, retiredInstanceIDs };
+}
+
+export function acceptAccountUpdate(
+  state: AccountsEpochState,
+  incoming: AccountsSnapshot,
+  base?: AccountsSnapshot,
+): AccountsEpochState {
+  const current = state.snapshot;
+  if (current && base && current !== base) {
+    if (current.instanceID !== incoming.instanceID) return state;
+    if (current.revision > incoming.revision) return state;
+  } else if (current && !base && current.instanceID !== incoming.instanceID) {
+    return state;
+  }
+  return acceptAccountsSnapshot(state, incoming);
+}
+
 export interface PrimaryPointerEvent {
   readonly button: number;
   readonly x: number;
@@ -164,6 +204,9 @@ export function createPrimaryClickHandler(activate: (target: string) => void) {
     },
     invalidate(target: string) {
       if (pressed?.target === target) pressed = undefined;
+    },
+    clear() {
+      pressed = undefined;
     },
   };
 }

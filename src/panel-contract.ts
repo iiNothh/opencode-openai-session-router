@@ -13,3 +13,17 @@ export interface RouterSnapshot {
   readonly revision: number;
   readonly assignments: readonly SessionAccountView[];
 }
+
+/** Saved native identities and menu positions only; never OAuth credentials. */
+export interface AccountRoutingView {
+  readonly id: string;
+  readonly index: number;
+  readonly label: string;
+  readonly enabled: boolean;
+}
+
+export interface AccountsSnapshot {
+  readonly instanceID: string;
+  readonly revision: number;
+  readonly accounts: readonly AccountRoutingView[];
+}

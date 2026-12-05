@@ -7,6 +7,7 @@ import { RouterRpc } from "./rpc";
 import { SessionRelay } from "./relay";
 import { RoutingPersistence, routingStorageKey } from "./persistence";
 import { SettingsPersistence, settingsStorageKey } from "./settings";
+import { AccountPreferencesPersistence, accountPreferencesKey } from "./account-preferences";
 
 // The public Responses entrypoint re-exports the native root model factory.
 // Exact identities only: compatible/custom routes must not enter OAuth routing.
@@ -34,21 +35,24 @@ export default Plugin.define({
     let closed = false;
     let unsubscribe = () => {};
     let unsubscribeDurable = () => {};
+    let unsubscribeAccounts = () => {};
     let persistence: RoutingPersistence | undefined;
     let settings: SettingsPersistence | undefined;
+    let preferences: AccountPreferencesPersistence | undefined;
     let emitTail = Promise.resolve();
     const close = async () => {
       if (closed) return;
       closed = true; // stop admission before cancellation/cleanup
       unsubscribe();
       unsubscribeDurable();
+      unsubscribeAccounts();
       accounts?.stop();
       runtime?.stop();
       // Public loader awaits this finalizer before the replacement hydrates.
       // Drain desired saved state BEFORE clearing any live runtime values.
       try {
         // Drain both independent documents even if either storage write failed.
-        const drained = await Promise.allSettled([persistence?.close(), settings?.close()]);
+        const drained = await Promise.allSettled([persistence?.close(), settings?.close(), preferences?.close()]);
         const failure = drained.find((result) => result.status === "rejected");
         if (failure?.status === "rejected") throw failure.reason;
       }
@@ -80,6 +84,11 @@ export default Plugin.define({
       set: (key, value) => run(context.storage.set(key, { version: value.version, enabled: value.enabled })),
     }, settingsStorageKey(context.location));
     store.setEnabled(yield* Effect.promise(() => settings!.hydrate()));
+    preferences = new AccountPreferencesPersistence({
+      get: (key) => run(context.storage.get(key)),
+      set: (key, value) => run(context.storage.set(key, { version: value.version, disabled: [...value.disabled] })),
+    }, accountPreferencesKey(context.location));
+    store.restoreAccountPreferences(yield* Effect.promise(() => preferences!.hydrate()));
     // Metadata-only, before RPC/hooks: completed children display restored IDs
     // projected onto today's FULL native credential order without model traffic.
     yield* Effect.promise((signal) => pool.refreshMetadata(signal));
@@ -93,9 +102,19 @@ export default Plugin.define({
         await settings!.save(enabled);
         return store.snapshot(); // current authoritative full state, including concurrent changes
       }),
+      accounts: () => Effect.sync(() => store.accountsSnapshot()),
+      setAccountEnabled: ({ id, enabled }) => Effect.promise(async () => {
+        if (closed) throw new Error("Routing runtime is closed.");
+        store.setAccountEnabled(id, enabled); // desired policy applies before storage completes
+        await preferences!.save(store.accountPreferences());
+        return store.accountsSnapshot();
+      }),
     }).pipe(Effect.orDie);
     unsubscribe = store.subscribe((snapshot) => {
       emitTail = emitTail.then(() => run(rpc.events.emit("changed", snapshot))).catch(() => {});
+    });
+    unsubscribeAccounts = store.subscribeAccounts((snapshot) => {
+      emitTail = emitTail.then(() => run(rpc.events.emit("accountsChanged", snapshot))).catch(() => {});
     });
 
     yield* context.session.hook("model.request", (request) => Effect.promise(async (signal) => {
@@ -165,6 +184,7 @@ export default Plugin.define({
         if (original.has(LOCAL_AUTH)) throw new Error("Managed native WebSocket destination changed.");
         return;
       }
+      if (!binding.call.exhaustion) store.requireAvailable(binding.call.routing.candidates);
       const headers = transport.localHeaders(original);
       // EACH handshake precedes native affinity/checkpoint/driver compilation.
       headers.set("x-opencode-local-affinity", randomBytes(24).toString("hex"));

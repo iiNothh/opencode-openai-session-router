@@ -1,5 +1,5 @@
 import { SessionRouter, type RoutingRequest } from "./router";
-import type { RouterSnapshot } from "./panel-contract";
+import type { AccountsSnapshot, RouterSnapshot } from "./panel-contract";
 import { RetryControl, type ModelRef } from "./retry-control";
 import type { DurableRouting } from "./persistence";
 
@@ -8,6 +8,28 @@ export interface AccountView {
   readonly id: string;
   /** Position in the FULL native credential order, not the compatible pool. */
   readonly index: number;
+  readonly label?: string;
+}
+
+/** Plugin-owned admission failure, NOT a native provider/authentication error. */
+export class NoEnabledAccountsError extends Error {
+  readonly wireReason: string;
+  constructor(reason: "all-disabled" | "no-saved" | "no-compatible" = "no-compatible") {
+    const issuer = "[opencode-openai-session-router]";
+    const remedy = "/oai-router-accounts";
+    super(reason === "all-disabled"
+      ? `${issuer} All OpenAI accounts are disabled for routing. Enable an account with ${remedy}.`
+      : reason === "no-saved"
+        ? `${issuer} No saved OpenAI accounts are available for routing. Connect an OpenAI account, then review routing with ${remedy}.`
+        : `${issuer} No enabled compatible OpenAI account is available for this routing operation. Enable a compatible account with ${remedy}.`);
+    this.name = "NoEnabledAccountsError";
+    // WebSocket close reasons have an actual 123-byte transport limit.
+    this.wireReason = reason === "all-disabled"
+      ? `${issuer} All OpenAI accounts are disabled. Enable one with ${remedy}.`
+      : reason === "no-saved"
+        ? `${issuer} No saved OpenAI accounts. Review ${remedy}.`
+        : `${issuer} No enabled compatible account for this operation. Use ${remedy}.`;
+  }
 }
 
 export interface LogicalCall {
@@ -52,9 +74,12 @@ export class RouterRuntime {
   private readonly primary = new Map<string, boolean>();
   private readonly listeners = new Set<(snapshot: RouterSnapshot) => void>();
   private readonly durableListeners = new Set<(state: DurableRouting) => void>();
+  private readonly accountsListeners = new Set<(snapshot: AccountsSnapshot) => void>();
+  private disabledAccounts = new Set<string>();
   private durableText = "";
   private current: RouterSnapshot = { instanceID: crypto.randomUUID(), revision: 0, enabled: true, assignments: [] };
   private enabledValue = true;
+  private currentAccounts: AccountsSnapshot = { instanceID: this.current.instanceID, revision: 0, accounts: [] };
   private disposed = false;
   private sequence = 0;
   readonly retryControl = new RetryControl(this.current.instanceID);
@@ -64,6 +89,9 @@ export class RouterRuntime {
   }
 
   get enabled(): boolean { return this.enabledValue; }
+  get allAccountsDisabled(): boolean {
+    return this.nativeOrder.length > 0 && this.nativeOrder.every(({ id }) => !this.accountEnabled(id));
+  }
 
   /** Admission policy only: never cancel calls, reset the cursor or erase history. */
   setEnabled(enabled: boolean): RouterSnapshot {
@@ -73,6 +101,44 @@ export class RouterRuntime {
     return this.snapshot();
   }
 
+  /** Preferences are keyed by stable native identity, never by menu position. */
+  restoreAccountPreferences(disabled: readonly string[]): void {
+    this.assertOpen();
+    if (this.nativeOrder.length || this.calls.size) throw new Error("Account preferences must hydrate before admission.");
+    this.disabledAccounts = new Set(disabled);
+  }
+
+  accountPreferences(): readonly string[] { return [...this.disabledAccounts].sort(); }
+  accountEnabled(id: string): boolean { return !this.disabledAccounts.has(id); }
+
+  setAccountEnabled(id: string, enabled: boolean): AccountsSnapshot {
+    this.assertOpen();
+    if (!this.nativeOrder.some((account) => account.id === id)) throw new Error("Native account no longer available.");
+    if (enabled) this.disabledAccounts.delete(id); else this.disabledAccounts.add(id);
+    this.updateCandidates();
+    this.publish();
+    return this.accountsSnapshot();
+  }
+
+  accountsSnapshot(): AccountsSnapshot { return structuredClone(this.currentAccounts); }
+
+  subscribeAccounts(listener: (snapshot: AccountsSnapshot) => void): () => void {
+    this.assertOpen();
+    this.accountsListeners.add(listener);
+    return () => { this.accountsListeners.delete(listener); };
+  }
+
+  private updateCandidates(): void {
+    this.router.setAccounts(this.accounts.filter(({ id }) => this.accountEnabled(id)).map(({ id }) => id));
+  }
+
+  requireAvailable(candidates: readonly string[] = this.accounts.map(({ id }) => id)): void {
+    if (!candidates.some((id) => this.available(id))) {
+      throw new NoEnabledAccountsError(!this.nativeOrder.length ? "no-saved" :
+        this.allAccountsDisabled ? "all-disabled" : "no-compatible");
+    }
+  }
+
   setAccounts(accounts: readonly AccountView[], nativeOrder: readonly AccountView[] = accounts): void {
     this.assertOpen();
     this.validateOrder(nativeOrder);
@@ -80,8 +146,8 @@ export class RouterRuntime {
     if (accounts.some(({ id }) => !nativeOrder.some((account) => account.id === id))) {
       throw new Error("Eligible accounts must belong to the native credential order.");
     }
-    this.router.setAccounts(accounts.map(({ id }) => id));
     this.accounts = accounts.map((account) => ({ ...account }));
+    this.updateCandidates();
     this.nativeOrder = nativeOrder.map((account) => ({ ...account }));
     this.publish();
   }
@@ -100,7 +166,7 @@ export class RouterRuntime {
     this.validateOrder(nativeOrder);
     this.nativeOrder = nativeOrder.map((account) => ({ ...account }));
     this.accounts = this.accounts.filter(({ id }) => nativeOrder.some((account) => account.id === id));
-    this.router.setAccounts(this.accounts.map(({ id }) => id));
+    this.updateCandidates();
     this.publish();
   }
 
@@ -143,6 +209,7 @@ export class RouterRuntime {
 
   begin(sessionID: string, kind: LogicalCall["kind"], model?: ModelRef): LogicalCall {
     this.assertOpen();
+    this.requireAvailable();
     if (this.calls.size >= this.capacity) {
       const idle = [...this.calls.values()].filter((call) => call.inFlight === 0).sort((a, b) =>
         Number(a.outcome !== "success") - Number(b.outcome !== "success") || a.recency - b.recency);
@@ -184,6 +251,7 @@ export class RouterRuntime {
     // already rejected by a rate limit. Only a successful auxiliary/nudge starts
     // a fresh bounded operation/current sticky CAS revision.
     const fresh = !call.exhaustion && (call.outcome === "new" || call.outcome === "success");
+    if (fresh) this.requireAvailable();
     const routing = fresh ? this.router.begin(call.sessionID) : call.routing;
     const tried = fresh ? new Set<string>() : call.tried;
     const limited = fresh ? new Set<string>() : call.limited;
@@ -198,9 +266,12 @@ export class RouterRuntime {
 
   complete(operation: RoutingOperation, accountID: string): void {
     const { call } = operation;
-    if (this.disposed || call.cancelled || this.calls.get(call.handle) !== call || !this.available(accountID)) return;
+    if (this.disposed || call.cancelled || this.calls.get(call.handle) !== call) return;
     operation.succeeded = true;
     call.exhaustion = undefined;
+    // Already-sent output may finish after a toggle. Recognize success but never
+    // newly commit an account that is now disabled/removed/incompatible.
+    if (!this.available(accountID)) return;
     this.router.commit(operation.routing, accountID);
     this.publish();
   }
@@ -218,7 +289,7 @@ export class RouterRuntime {
   }
 
   available(accountID: string): boolean {
-    return this.accounts.some(({ id }) => id === accountID);
+    return this.accountEnabled(accountID) && this.accounts.some(({ id }) => id === accountID);
   }
 
   commit(call: LogicalCall, accountID: string): boolean {
@@ -273,6 +344,7 @@ export class RouterRuntime {
     this.calls.clear();
     this.listeners.clear();
     this.durableListeners.clear();
+    this.accountsListeners.clear();
     for (const [id] of this.router.entries()) this.router.removeSession(id);
     this.primary.clear();
     this.accounts = [];
@@ -295,6 +367,13 @@ export class RouterRuntime {
   }
 
   private publish(): void {
+    const accounts = this.nativeOrder.map(({ id, index, label }) => ({
+      id, index, label: label ?? id, enabled: this.accountEnabled(id),
+    }));
+    if (JSON.stringify(accounts) !== JSON.stringify(this.currentAccounts.accounts)) {
+      this.currentAccounts = { instanceID: this.current.instanceID, revision: this.currentAccounts.revision + 1, accounts };
+      for (const listener of this.accountsListeners) listener(this.accountsSnapshot());
+    }
     const durable = this.durableSnapshot();
     const text = JSON.stringify(durable);
     if (text !== this.durableText) {

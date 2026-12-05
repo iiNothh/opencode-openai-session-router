@@ -39,3 +39,18 @@ test("RPC rejects malformed payloads", async () => {
     instanceID: "runtime", revision: 4, assignments: [],
   })).toHaveProperty("issues");
 });
+
+test("accounts RPC returns full metadata-only snapshots and requires stable-ID boolean toggle input", async () => {
+  const snapshot = { instanceID: "runtime", revision: 4, accounts: [
+    { id: "saved-native-id", index: 2, label: "OpenAI", enabled: false },
+  ] };
+  expect(await RouterRpc.methods.accounts.input["~standard"].validate({})).toEqual({ value: {} });
+  expect(await RouterRpc.methods.accounts.output["~standard"].validate(snapshot)).toEqual({ value: snapshot });
+  expect(await RouterRpc.methods.setAccountEnabled.output["~standard"].validate(snapshot)).toEqual({ value: snapshot });
+  expect(await RouterRpc.events.accountsChanged.schema["~standard"].validate(snapshot)).toEqual({ value: snapshot });
+  expect(await RouterRpc.methods.setAccountEnabled.input["~standard"].validate({ id: "saved-native-id", enabled: false }))
+    .toEqual({ value: { id: "saved-native-id", enabled: false } });
+  for (const input of [{ enabled: false }, { id: 3, enabled: false }, { id: "saved-native-id", enabled: "off" }]) {
+    expect(await RouterRpc.methods.setAccountEnabled.input["~standard"].validate(input)).toHaveProperty("issues");
+  }
+});

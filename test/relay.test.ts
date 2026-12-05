@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { SessionRelay } from "../src/relay";
-import { RouterRuntime } from "../src/runtime";
+import { NoEnabledAccountsError, RouterRuntime } from "../src/runtime";
 import { LOCAL_AUTH, upstreamHeaders } from "../src/accounts";
 import { CONTROL, type ModelRef } from "../src/retry-control";
 import { ResponseLifecycle, wireEvent, compactSuccess, wsLimit } from "../src/relay-protocol";
@@ -214,6 +214,206 @@ function fixture(mode: Mode = "success", count = 3, capacity = 2048) {
     mode: (value: Mode) => { current = value; },
     close: () => { gate.resolve(); relay.close(); runtime.dispose(); upstream.stop(true); } };
 }
+
+test("disabled primary candidate never receives HTTP or WS model traffic; one enabled account retains full native index", async () => {
+  for (const transport of ["http", "ws"]) {
+    const f = fixture("success", 2);
+    try {
+      f.runtime.setAccountEnabled("a0", false);
+      const op = f.call("enabled-only");
+      if (transport === "http") await (await f.http(op)).text();
+      else {
+        const result = await f.ws(op);
+        await result.done;
+        result.socket.close();
+      }
+      await until(() => op.entry.inFlight === 0);
+      expect(f.captures.map(({ account }) => account)).toEqual(["Bearer fake-a1"]);
+      expect(f.runtime.snapshot().assignments).toEqual([{ sessionID: "enabled-only", accountIndex: 3 }]);
+      expect(op.entry.outcome).toBe("success");
+    } finally { f.close(); }
+  }
+});
+
+test("HTTP policy is rechecked AFTER pending auth resolution; skip disabled candidate, or owned empty error with zero sends", async () => {
+  for (const allOff of [false, true]) {
+    const runtime = new RouterRuntime();
+    runtime.setAccounts([{ id: "a", index: 0 }, { id: "b", index: 1 }]);
+    const began = deferred(), gate = deferred();
+    const sends: string[] = [];
+    const relay = new SessionRelay(runtime, {
+      headers: async (id, _family, headers) => {
+        if (id === "a") { began.resolve(); await gate.promise; }
+        const result = upstreamHeaders(headers); result.set("authorization", id); return result;
+      },
+      fetch: async (_input, init) => {
+        sends.push(new Headers(init?.headers).get("authorization")!);
+        return new Response(sse(events()), { headers: { "content-type": "text/event-stream" } });
+      },
+      connect: () => { throw new Error("No WS IO expected."); },
+    });
+    try {
+      const call = runtime.begin("s", "primary", model);
+      const base = relay.bind(call, "codex");
+      const pending = relay.respondHTTP(new Request(base + "/responses", { method: "POST",
+        headers: relay.localHeaders(new Headers()), body: '{"model":"gpt-5","input":[]}' }));
+      const outcome = pending.then((response) => response, (error) => error);
+      await began.promise;
+      runtime.setAccountEnabled("a", false);
+      if (allOff) runtime.setAccountEnabled("b", false);
+      gate.resolve();
+      const result = await outcome;
+      if (allOff) {
+        expect(result).toBeInstanceOf(NoEnabledAccountsError);
+        expect(result.message).toContain("[opencode-openai-session-router] All OpenAI accounts are disabled");
+        expect(result.message).toContain("/oai-router-accounts");
+        expect(result.message).not.toContain("ACC");
+        expect(sends).toEqual([]);
+      } else {
+        expect(result).toBeInstanceOf(Response);
+        await result.text();
+        expect(sends).toEqual(["b"]);
+        expect(runtime.router.getAssignedAccount("s")).toBe("b");
+      }
+      expect(call.inFlight).toBe(0);
+    } finally { gate.resolve(); relay.close(); runtime.dispose(); }
+  }
+});
+
+test("disabled/re-enabled stale auxiliary handle never forgets A429 across B500; completed nudge alone gets fresh bounds", async () => {
+  const runtime = new RouterRuntime();
+  runtime.setAccounts([{ id: "a", index: 0 }, { id: "b", index: 1 }]);
+  const sends: string[] = [];
+  let successful = false;
+  const relay = new SessionRelay(runtime, {
+    headers: async (id, _family, headers) => { const result = upstreamHeaders(headers); result.set("authorization", id); return result; },
+    fetch: async (_input, init) => {
+      const id = new Headers(init?.headers).get("authorization")!;
+      sends.push(id);
+      return id === "a" ? new Response(throttle, { status: 429 }) :
+        successful ? new Response(compactBody) : new Response("synthetic500", { status: 500 });
+    },
+  });
+  try {
+    const call = runtime.begin("s", "compaction", model);
+    const base = relay.bind(call, "codex");
+    const request = () => new Request(base + "/responses/compact", { method: "POST",
+      headers: relay.localHeaders(new Headers()), body: '{"model":"gpt-5","input":[]}' });
+    expect((await relay.respondHTTP(request())).status).toBe(500);
+    expect(sends).toEqual(["a", "b"]);
+    runtime.setAccountEnabled("a", false); runtime.setAccountEnabled("b", false);
+    await expect(relay.respondHTTP(request())).rejects.toBeInstanceOf(NoEnabledAccountsError);
+    expect(sends).toEqual(["a", "b"]);
+    runtime.setAccountEnabled("a", true);
+    expect((await relay.respondHTTP(request())).status).toBe(409); // a remains rate-latched, not resent
+    expect([...call.limited]).toEqual(["a"]);
+    expect(sends).toEqual(["a", "b"]);
+    runtime.setAccountEnabled("b", true); successful = true;
+    await (await relay.respondHTTP(request())).text();
+    expect(sends).toEqual(["a", "b", "b"]);
+    expect(call.outcome).toBe("success");
+    expect(runtime.router.getAssignedAccount("s")).toBe("b");
+    await (await relay.respondHTTP(request())).text();
+    expect(sends).toEqual(["a", "b", "b", "b"]);
+    expect([...call.limited]).toEqual([]);
+  } finally { relay.close(); runtime.dispose(); }
+});
+
+test("already-sent HTTP/WS visible responses finish after account disable without cancellation/replay", async () => {
+  for (const transport of ["http", "ws"]) {
+    const f = fixture("stream", 2);
+    try {
+      const op = f.call("sent");
+      if (transport === "http") {
+        const response = await f.http(op);
+        f.runtime.setAccountEnabled("a0", false);
+        f.gate.resolve();
+        expect(await response.text()).toContain("response.completed");
+      } else {
+        const response = await f.ws(op);
+        await until(() => response.received.some((raw) => raw.includes("response.output_text.delta")));
+        f.runtime.setAccountEnabled("a0", false);
+        f.gate.resolve();
+        await response.done;
+        expect(response.received.some((raw) => raw.includes("response.completed"))).toBe(true);
+        response.socket.close();
+      }
+      await until(() => op.entry.inFlight === 0);
+      expect(op.entry.cancelled).not.toBe(true);
+      expect(op.entry.outcome).toBe("success");
+      expect(f.captures.map(({ account }) => account)).toEqual(["Bearer fake-a0"]);
+      expect(f.runtime.router.getAssignedAccount("sent")).toBe("a0"); // history retained, no policy erase
+      expect(f.call("next").entry.routing.candidates).toEqual(["a1"]);
+    } finally { f.close(); }
+  }
+});
+
+test("WS preconnected but unsent disabled account is replaced before original native model frame", async () => {
+  const f = fixture("success", 2);
+  let socket: WebSocket | undefined;
+  try {
+    const op = f.call("prepared");
+    socket = new NativeSocket(op.base.replace("http:", "ws:") + "/responses", { headers: Object.fromEntries(op.headers) });
+    const opened = new Promise<void>((resolve, reject) => {
+      socket!.onopen = () => resolve(); socket!.onerror = () => reject(new Error("Fixture upgrade failed."));
+    });
+    const done = new Promise<void>((resolve) => {
+      socket!.onmessage = (event) => { if (String(event.data).includes("response.completed")) resolve(); };
+    });
+    await opened;
+    f.runtime.setAccountEnabled("a0", false);
+    socket.send('{"type":"response.create","model":"gpt-5","input":[]}');
+    await done;
+    await until(() => op.entry.inFlight === 0);
+    expect(f.handshakes).toEqual(["Bearer fake-a0", "Bearer fake-a1"]);
+    expect(f.captures.map(({ account }) => account)).toEqual(["Bearer fake-a1"]);
+    expect(op.entry.outcome).toBe("success");
+  } finally { socket?.close(); f.close(); }
+});
+
+test("WS disable DURING upstream preconnect closes unsent A socket and opens B, never sends A model frame", async () => {
+  const runtime = new RouterRuntime();
+  runtime.setAccounts([{ id: "a", index: 0 }, { id: "b", index: 1 }]);
+  const began = deferred(), gate = deferred();
+  const handshakes: string[] = [], frames: string[] = [], closed: string[] = [];
+  const upstream = Bun.serve<{ id: string }>({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request, server) {
+      const id = request.headers.get("authorization")!;
+      handshakes.push(id);
+      if (id === "a") { began.resolve(); await gate.promise; }
+      if (server.upgrade(request, { data: { id } })) return;
+      return new Response(null, { status: 400 });
+    },
+    websocket: {
+      message(socket) { frames.push(socket.data.id); for (const event of events()) socket.send(JSON.stringify(event)); },
+      close(socket) { closed.push(socket.data.id); },
+    },
+  });
+  const relay = new SessionRelay(runtime, {
+    headers: async (id, _family, headers) => { const result = upstreamHeaders(headers); result.set("authorization", id); return result; },
+    connect: (_url, headers) => new NativeSocket(upstream.url.origin.replace("http:", "ws:"), { headers: Object.fromEntries(headers) }),
+  });
+  let socket: WebSocket | undefined;
+  try {
+    const call = runtime.begin("s", "primary", model);
+    const base = relay.bind(call, "codex");
+    socket = new NativeSocket(base.replace("http:", "ws:") + "/responses", { headers: Object.fromEntries(relay.localHeaders(new Headers())) });
+    const done = new Promise<void>((resolve, reject) => {
+      socket!.onopen = () => socket!.send('{"type":"response.create","model":"gpt-5","input":[]}');
+      socket!.onmessage = (event) => { if (String(event.data).includes("response.completed")) resolve(); };
+      socket!.onerror = () => reject(new Error("Fixture upgrade failed."));
+    });
+    await began.promise;
+    runtime.setAccountEnabled("a", false);
+    gate.resolve();
+    await done;
+    await until(() => closed.includes("a") && call.inFlight === 0);
+    expect(handshakes).toEqual(["a", "b"]);
+    expect(frames).toEqual(["b"]);
+    expect(call.outcome).toBe("success");
+  } finally { gate.resolve(); socket?.close(); relay.close(); runtime.dispose(); upstream.stop(true); }
+});
 
 test("HTTP15-account bounded exhaustion, genuine quota ownership and exact cached replay have no extra upstream sends", async () => {
   for (const mode of ["exhaust", "quota"] as const) {
