@@ -214,7 +214,7 @@ describe("native sidebar rendering", () => {
       await setup.flush();
       const frame = setup.captureCharFrame();
       expect(frame).toContain("› ACCOUNT ROUTER · 10");
-      expect(frame).toContain("ACC");
+      expect(frame).toContain("Accounts");
       expect(frame).not.toContain("│");
       expect(frame).toContain("…");
       expect(frame).not.toMatch(/\bOFF\b/);
@@ -552,7 +552,7 @@ describe("native sidebar rendering", () => {
       expect(frame()).toContain("agent-29: Native title");
       expect(frame()).not.toContain("agent-29: agent-29:");
       expect(frame()).toContain("⌄ ACCOUNT ROUTER · 10");
-      expect(frame()).toContain("ACC");
+      expect(frame()).toContain("Accounts");
       expect(frame()).toContain("ON");
       expect(countRows()).toBeLessThanOrEqual(10);
       const rowSpans = setup.captureSpans().lines.flatMap((line) => line.spans);

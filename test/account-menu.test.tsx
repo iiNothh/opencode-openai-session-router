@@ -259,7 +259,7 @@ describe("account routing menu", () => {
     close();
   });
 
-  test("the ACC sidebar control opens the account dialog on completed release", async () => {
+  test("the Accounts button has neutral action styling and opens on completed release", async () => {
     const fake = fakeContext([]);
     const { SidebarView } = await import("../src/sidebar");
     const setup = await testRender(
@@ -290,8 +290,13 @@ describe("account routing menu", () => {
       await setup.renderOnce();
       await setup.flush();
       const lines = setup.captureCharFrame().split("\n");
-      const y = lines.findIndex((line) => line.includes("ACC"));
-      const x = lines[y].lastIndexOf("ACC");
+      const y = lines.findIndex((line) => line.includes("Accounts"));
+      const x = lines[y].lastIndexOf("Accounts");
+      const spans = setup.captureSpans().lines.flatMap((line) => line.spans);
+      const button = spans.find((span) => span.text.includes("Accounts"));
+      const toggle = spans.find((span) => span.text.includes("ON"));
+      expect(button?.bg.toInts()).toEqual([65, 68, 76, 255]);
+      expect(button?.bg.toInts()).not.toEqual(toggle?.bg.toInts());
       await setup.mockMouse.pressDown(x, y);
       expect(fake.dialogs).toHaveLength(0);
       await setup.mockMouse.release(x, y);

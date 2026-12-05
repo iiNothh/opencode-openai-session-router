@@ -151,7 +151,8 @@ The **Account Router** section appears in the main session's right sidebar:
 - Click a row to open its session. Hover highlights the row without changing its
   agent color.
 - The header collapses the list independently of the routing switch.
-- **ACC**, immediately left of the routing switch, opens the account menu.
+- **Accounts**, immediately left of the routing switch, opens the account menu.
+  Its neutral action-button background is separate from the green/red routing state.
 - All controls activate on a completed primary-button press and release.
   Control labels are nonselectable; session titles remain selectable.
 
@@ -170,7 +171,7 @@ The preference is saved per Location and is controlled only from the sidebar.
 
 ### Choose accounts for routing
 
-Run **`/oai-router-accounts`** or click **ACC** in the sidebar header to open the
+Run **`/oai-router-accounts`** or click **Accounts** in the sidebar header to open the
 same scrollable account menu. Each row shows the native account number and label,
 with its own **ON / OFF** button.
 

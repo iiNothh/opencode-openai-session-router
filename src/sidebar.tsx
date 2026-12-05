@@ -370,6 +370,7 @@ export function SidebarView(props: SidebarViewProps) {
   }) => {
     if (!pointerWithinRenderable(event.currentTarget, event.x, event.y)) clicks.cancel(target, event);
   };
+  const [accountsHovered, setAccountsHovered] = createSignal(false);
   const rows = () => props.getRows();
   return (
     <box
@@ -394,12 +395,19 @@ export function SidebarView(props: SidebarViewProps) {
           <text selectable={false} fg={props.accent}> ACCOUNT ROUTER · {rows().length}</text>
         </box>
         <box
+          backgroundColor={props.hoverBackground}
+          paddingLeft={1}
+          paddingRight={1}
           onMouseDown={(event) => controlDown("accounts", event)}
           onMouseUp={(event) => controlUp("accounts", event)}
           onMouseDrag={(event) => clicks.cancel("accounts", event)}
-          onMouseOut={(event) => controlOut("accounts", event)}
+          onMouseOver={() => setAccountsHovered(true)}
+          onMouseOut={(event) => {
+            controlOut("accounts", event);
+            if (!pointerWithinRenderable(event.currentTarget, event.x, event.y)) setAccountsHovered(false);
+          }}
         >
-          <text selectable={false} fg={props.accent}>ACC</text>
+          <text selectable={false} fg={accountsHovered() ? COLORS.white : props.accent}>Accounts</text>
         </box>
         <box
           backgroundColor={statusColor()}
