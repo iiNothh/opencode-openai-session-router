@@ -1,0 +1,148 @@
+name: Validate and release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Resume an EXISTING vX.Y.Z tag on main; never bump again"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# GitHub may coalesce pending main pushes; one validated push/batch gets one patch.
+concurrency:
+  group: session-router-${{ github.event.pull_request.number || 'main-release' }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip release]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_tag || github.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.3.14
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.3
+          package-manager-cache: false
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun run typecheck
+      - run: bun run test
+      - run: bun run build
+      - run: bun run verify:package
+
+  release:
+    needs: validate
+    if: >-
+      github.repository == 'iiNothh/opencode-openai-session-router' &&
+      github.event_name != 'pull_request' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.ref == 'refs/heads/main' && github.actor != 'github-actions[bot]'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RETRY_TAG: ${{ inputs.release_tag }}
+      SOURCE_SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_tag || github.sha }}
+          fetch-depth: 0
+      - name: Guard trusted main/tag and skip superseded push
+        id: guard
+        shell: bash
+        run: |
+          if [[ -n "$RETRY_TAG" ]]; then
+            [[ "$RETRY_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 1
+            [[ "$(git rev-parse HEAD)" == "$(git rev-parse "refs/tags/$RETRY_TAG")" ]] || exit 1
+            git merge-base --is-ancestor HEAD origin/main
+          elif [[ "$(git rev-parse origin/main)" != "$SOURCE_SHA" ]]; then
+            echo "::notice::Main advanced; its newer push will handle the release."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: steps.guard.outputs.ready == 'true'
+        with:
+          bun-version: 1.3.14
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.guard.outputs.ready == 'true'
+        with:
+          node-version: 24.22.3
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - if: steps.guard.outputs.ready == 'true'
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Prepare local version (resume tags without rebump)
+        if: steps.guard.outputs.ready == 'true'
+        id: version
+        shell: bash
+        run: |
+          if [[ -n "$RETRY_TAG" ]]; then
+            version="$(bun scripts/version.ts --check-tag "$RETRY_TAG")"
+          else
+            version="$(bun scripts/version.ts --write)"
+          fi
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "artifact=$RUNNER_TEMP/release/opencode-openai-session-router-$version.tgz" >> "$GITHUB_OUTPUT"
+      - name: Build and verify BEFORE any remote version/tag/release
+        if: steps.guard.outputs.ready == 'true'
+        run: |
+          bun run build
+          bun run verify:package --out-dir "$RUNNER_TEMP/release"
+      - name: Commit version and atomically push main/tag
+        if: steps.guard.outputs.ready == 'true' && inputs.release_tag == ''
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        shell: bash
+        run: |
+          [[ "$(git ls-remote origin refs/heads/main | cut -f1)" == "$SOURCE_SHA" ]] || {
+            echo "::error::Main advanced during verification; rerun from the newer push."
+            exit 1
+          }
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- package.json
+          git commit -m "chore(release): $TAG [skip release]" -m "Release-source: $SOURCE_SHA"
+          git tag "$TAG"
+          git push --atomic origin HEAD:refs/heads/main "$TAG"
+      - name: Create or resume GitHub release asset
+        if: steps.guard.outputs.ready == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          ARTIFACT: ${{ steps.version.outputs.artifact }}
+        shell: bash
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ARTIFACT" --clobber
+          else
+            gh release create "$TAG" "$ARTIFACT" --verify-tag --title "$TAG" --generate-notes
+          fi
+      # Default OFF until first public npm bootstrap, OIDC trusted publisher with
+      # DIRECT publish allowed, and repo variable NPM_PUBLISH_ENABLED=true.
+      - name: Check npm version for idempotent recovery
+        if: steps.guard.outputs.ready == 'true' && vars.NPM_PUBLISH_ENABLED == 'true'
+        id: npm
+        shell: bash
+        run: |
+          exists="$(bun scripts/registry-status.ts)"
+          echo "exists=$exists" >> "$GITHUB_OUTPUT"
+      - name: Publish to npm using OIDC (no repository npm secret)
+        if: steps.guard.outputs.ready == 'true' && vars.NPM_PUBLISH_ENABLED == 'true' && steps.npm.outputs.exists == 'false'
+        env:
+          ARTIFACT: ${{ steps.version.outputs.artifact }}
+        run: npm publish "$ARTIFACT" --access public --ignore-scripts

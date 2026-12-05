@@ -1,0 +1,24 @@
+node_modules/
+dist/
+coverage/
+*.tgz
+
+# Local configuration and sensitive environment values
+.env
+.env.*
+!.env.example
+
+# Runtime and verification artifacts
+*.log
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.host-smoke-*/
+.relay-smoke-*/
+
+# OS metadata
+.DS_Store
+Thumbs.db
