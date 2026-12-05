@@ -23,24 +23,50 @@ no second login flow, token file or globally active account switching.
 
 ## Installation
 
-### From npm
+Choose **one** of the following methods.
 
-After the first npm publication, add the package name to your OpenCode
-configuration. OpenCode installs the package and its dependencies:
+### 1. Install with OpenCode (recommended)
+
+```sh
+opencode plugin add opencode-openai-session-router@latest
+```
+
+This command installs the published npm package and **automatically adds it to
+your global OpenCode configuration** (`opencode.json` or `opencode.jsonc`).
+It loads both account routing and the sidebar; no separate `npm install` or
+manual configuration step is needed.
+
+`@latest` tells OpenCode to follow new published releases automatically.
+
+**`npm install opencode-openai-session-router` alone does not register the
+plugin in OpenCode or edit its configuration.** Use the command above instead.
+
+To pin a specific release, use
+`opencode plugin add opencode-openai-session-router@0.1.1`.
+
+### 2. Add to opencode.json manually
+
+Alternatively, add the npm package name to the `plugins` array in your existing
+OpenCode configuration. OpenCode installs the package and its dependencies:
 
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["opencode-openai-session-router"]
+  "plugins": ["opencode-openai-session-router@latest"]
 }
 ```
 
-You can pin a published version with `opencode-openai-session-router@X.Y.Z`.
-Preserve your other plugins and settings.
+Use `~/.config/opencode/opencode.json(c)` for a global installation, or your
+project's `opencode.json(c)` for that project. Both methods follow new releases
+through `@latest`. Preserve your other plugins and settings. To opt out of
+automatic updates, pin a published version with
+`opencode-openai-session-router@0.1.1`.
 
-### From GitHub
+### Other installation options
 
-After the source has been pushed, OpenCode also accepts a Git package specifier:
+#### From GitHub
+
+OpenCode also accepts a Git package specifier:
 
 ```jsonc
 {
@@ -56,17 +82,7 @@ it with a published tag such as `vX.Y.Z`; use an actual version from
 [GitHub Releases](https://github.com/iiNothh/opencode-openai-session-router/releases).
 Git installation requires Git.
 
-For a separate npm-managed project, the equivalent dependency command is:
-
-```sh
-npm install "git+https://github.com/iiNothh/opencode-openai-session-router.git#main"
-```
-
-That command installs a dependency, but does not activate it in OpenCode by
-itself. Use the OpenCode configuration above, or a directory URL pointing to the
-installed package.
-
-### From a local clone
+#### From a local clone
 
 ```sh
 git clone https://github.com/iiNothh/opencode-openai-session-router.git
@@ -92,6 +108,8 @@ Preserve your other plugins and settings.
 
 Every installation method loads both server routing and the TUI sidebar.
 OpenCode reloads configuration on save; use `/reload` if needed.
+If you are switching from a local clone or Git entry to npm, remove that old
+entry rather than configuring this plugin twice.
 
 Runtime exports intentionally point to the included TypeScript sources, because
 OpenCode 2.4.4 disables install lifecycle scripts for plugins. Git installations
